@@ -1,7 +1,8 @@
 # Creates a Buildkite pull-request build for an approved fork-PR commit. See README.md.
 #
 # Runs with a Buildkite token, so it must never check out or run PR code. Values from
-# the PR (branch, title, names) are untrusted: pass them via env, build JSON with jq.
+# the PR (branch, title, names) are untrusted: pass them via env, build JSON with jq,
+# never interpolate them into the script.
 name: Buildkite PR relay
 
 on:
@@ -56,7 +57,8 @@ jobs:
       HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
       HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-      # Whoever triggered the run: the approver, or the author if GitHub didn't ask for approval.
+      # Whoever triggered the run: who approved or re-ran it, or the author if GitHub
+      # didn't ask for approval.
       APPROVER: ${{ github.event.workflow_run.triggering_actor.login }}
       BK_ORG: ${{ inputs.organization }}
       BK_PIPELINE: ${{ inputs.pipeline }}

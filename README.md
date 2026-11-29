@@ -7,17 +7,19 @@ Builds pull requests from forks on Buildkite, but only commits a maintainer has 
 GitHub can hold workflow runs on outside contributors' PRs until a maintainer clicks
 *Approve workflows to run*. This repository turns that approval into a Buildkite build.
 
-1. **Approval.** A trivial `pull_request` workflow runs for every PR commit. On an outside
-   contributor's fork PR, GitHub holds the run until a maintainer approves that commit.
-2. **Relay.** When the run completes successfully, a `workflow_run` workflow on the default
-   branch calls [`relay.yml`](.github/workflows/relay.yml). The relay:
-   - requires the user who triggered the run (the approver, or the author if GitHub didn't
-     ask for approval) to have write access;
-   - skips the commit if it is no longer the head of an open PR;
-   - refuses PRs against other base branches, and PRs that change `.github/` or `.buildkite/`
-     (by default);
+1. **Approval.** Opening, reopening or pushing to a PR triggers a trivial `pull_request`
+   run for its head commit. On an outside contributor's fork PR, GitHub holds the run until
+   a maintainer approves it.
+2. **Relay.** When the run completes, a `workflow_run` workflow on the default branch calls
+   [`relay.yml`](.github/workflows/relay.yml), which acts only on successful fork-PR runs.
+   The relay:
+   - requires the user who triggered the run (who approved or re-ran it, or the author if
+     GitHub didn't ask for approval) to have write access;
+   - does nothing, and posts no status, unless the commit is still the head of an open PR;
+   - by default, requires the PR to target the default branch and to leave `.github/` and
+     `.buildkite/` unchanged;
    - creates a Buildkite pull-request build of the commit, or reuses an existing one, and
-     cancels the PR's builds of older commits;
+     cancels the PR's queued or running builds of older commits;
    - reports the outcome as a `Buildkite PR relay` commit status. A success means a build
      exists, not that CI passed.
 
@@ -27,11 +29,11 @@ The relay never checks out or runs PR code.
 
 - **Only fork PRs.** Turn off fork-PR builds in Buildkite, and leave branch pushes, tags and
   same-repository PRs to the Buildkite webhook. Those come from people with write access.
-- **Two workflows.** GitHub only holds `pull_request` runs for approval. Such a run gets no
-  secrets and uses the PR's copy of the workflow, which the author can edit. A
+- **Two workflows.** GitHub holds a fork PR's `pull_request` run for approval, but that run
+  has no access to secrets and uses the PR's copy of the workflow, which the author can edit. A
   `workflow_run` uses the default branch's copy and gets the Buildkite token.
-- **A Buildkite API token, not a branch push.** The API creates a build of the exact commit
-  that carries the PR number, base branch and fork URL, like a webhook-created fork-PR
+- **A Buildkite API token, not a branch push.** The API creates a build of the exact commit and
+  records the PR number, base branch and fork URL on it, like a webhook-created fork-PR
   build.
   - A push to a branch of the repository would instead create a branch build: PR-only
     pipelines (such as JuliaLang/julia's) would skip it, and pipelines and hooks would see
@@ -52,7 +54,7 @@ Replace `OWNER/REPO` and `ORG`.
 2. **Create a Buildkite API token** with only `read_builds` and `write_builds` at
    https://buildkite.com/user/api-access-tokens/new. It can create builds in every pipeline
    its user can build, so prefer a user limited to the relayed pipelines.
-3. **Add the token as an Actions secret** at
+3. **Save the token as the Actions secret `BUILDKITE_TOKEN`** at
    https://github.com/OWNER/REPO/settings/secrets/actions/new, or as an org secret at
    https://github.com/organizations/ORG/settings/secrets/actions/new.
 4. **Turn off fork builds in Buildkite.** In the pipeline's GitHub settings, disable
@@ -105,7 +107,7 @@ jobs:
 
 ## Approving
 
-- **Every push needs its own approval.** Review the PR, reload it, and check that the head
+- **Every new head commit needs its own approval.** Review the PR, reload it, and check that the head
   commit is still the one you reviewed before clicking *Approve workflows to run*. The
   button approves whatever the head is when you click.
 - **PRs that change `.github/` or `.buildkite/` aren't relayed.** To build one, push it to a
@@ -116,8 +118,7 @@ jobs:
 ## Security
 
 - **The relay never checks out PR files.** It reads the PR through the GitHub API and
-  checks changed paths in a bare git repository. PR-provided strings reach the script only
-  through environment variables.
+  checks changed paths in a bare git repository.
 - **Builds are pinned** to the approved commit.
 - **Approved commits run in the pipeline's normal jobs,** which may share caches with
   trusted builds. Approve accordingly.
