@@ -100,8 +100,14 @@ jobs:
 
           bk() {  # method path [curl args...]
             local method=$1 path=$2; shift 2
-            curl -fsS -X "$method" -H "Authorization: Bearer $BUILDKITE_TOKEN" \
-              "https://api.buildkite.com/v2/organizations/$BK_ORG/pipelines/$BK_PIPELINE/$path" "$@"
+            curl -sS --fail-with-body -X "$method" -H "Authorization: Bearer $BUILDKITE_TOKEN" \
+              "https://api.buildkite.com/v2/organizations/$BK_ORG/pipelines/$BK_PIPELINE/$path" "$@" || {
+              local rc=$?
+              echo "::error::Buildkite API $method $path failed; token scopes:" \
+                "$(curl -sS -H "Authorization: Bearer $BUILDKITE_TOKEN" \
+                     https://api.buildkite.com/v2/access-token | jq -c .scopes)" >&2
+              return $rc
+            }
           }
 
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid head sha"; exit 1; }
