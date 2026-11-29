@@ -159,7 +159,7 @@ jobs:
             changed=$(git -C pr.git diff --no-renames --name-only "$mb" "$SHA" -- "${paths[@]}")
             if [ -n "$changed" ]; then
               printf 'Protected files changed:\n%s\n' "$changed" >> "$GITHUB_STEP_SUMMARY"
-              refuse "Changes ${PROTECTED_PATHS// /, }; a maintainer has to build this from a branch."
+              refuse "Changes $(paste -sd, - <<<"$changed"); a maintainer has to build this from a branch."
             fi
           fi
 
