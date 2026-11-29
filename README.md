@@ -104,6 +104,11 @@ Inputs:
 
 - **Approving.** Review the latest commit, then click *Approve workflows to run* on the
   PR. Every new push needs a new approval.
+- **The button approves the head at the moment you click, not the commit you reviewed.**
+  It sends no commit or run ID. If the author pushes in between, the click approves the
+  new commit. Reload the PR right before approving, or approve from the workflow run's
+  own page, which shows the commit. Every relayed build gets an `Approved by …` status on
+  its exact commit, so an unexpected commit shows up afterwards.
 - **Read-only members.** Organization members and collaborators without write access skip
   GitHub's approval. Their PRs get a failing `Buildkite PR relay` status instead. To build
   such a commit, re-run its *Buildkite approval* workflow from the Actions tab.
