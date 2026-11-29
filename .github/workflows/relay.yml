@@ -1,21 +1,14 @@
-# Creates a Buildkite pull-request build for a fork PR commit that a maintainer approved.
+# Creates a Buildkite pull-request build for an approved fork-PR commit. See README.md.
 #
-# Called from a `workflow_run` workflow that listens for the repository's trivial
-# "Buildkite approval" workflow (see README.md). GitHub holds that workflow's run for a
-# fork PR until a maintainer clicks "Approve workflows to run". That approval is per
-# commit, so a successful run means "this commit may be built".
-#
-# This workflow runs the base repository's default-branch code and holds a Buildkite
-# token. It must never check out or execute anything from the pull request. Every value
-# taken from the PR (branch, title, repository names) is attacker-controlled: values reach
-# the script only through env, and JSON is built with jq.
+# Runs with a Buildkite token, so it must never check out or run PR code. Values from
+# the PR (branch, title, names) are untrusted: pass them via env, build JSON with jq.
 name: Buildkite PR relay
 
 on:
   workflow_call:
     inputs:
       pipeline:
-        description: Slug of the Buildkite pipeline to build in.
+        description: Buildkite pipeline slug.
         type: string
         required: true
       organization:
@@ -23,20 +16,15 @@ on:
         type: string
         default: julialang
       base-branches:
-        description: >-
-          Space-separated glob patterns of PR base branches to relay (bash pattern
-          matching). Empty means only the repository's default branch.
+        description: Space-separated globs of allowed PR base branches; empty means the default branch.
         type: string
         default: ""
       protected-paths:
-        description: >-
-          Space-separated paths. A PR that changes anything under them is not relayed,
-          so that pipeline definitions, hooks and workflows always come from the base
-          branch. A maintainer can build such a PR by pushing it to a branch.
+        description: Space-separated git pathspecs; PRs that change them are not relayed. Empty disables the check.
         type: string
         default: ".github .buildkite"
       status-context:
-        description: Context of the commit status reporting the relay's outcome.
+        description: Name of the relay's commit status.
         type: string
         default: "Buildkite PR relay"
     secrets:
@@ -46,7 +34,7 @@ on:
 
 jobs:
   relay:
-    # Only fork PRs; same-repo PRs are built by the Buildkite webhook as usual.
+    # Only fork PRs; the Buildkite webhook builds same-repo PRs.
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
@@ -56,7 +44,7 @@ jobs:
       contents: read
       pull-requests: read
       statuses: write
-    # One relay at a time per PR branch; a newer pending run replaces an older one.
+    # One relay per PR branch at a time; a newer pending run replaces an older one.
     concurrency:
       group: buildkite-pr-relay-${{ github.repository }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
     env:
@@ -68,8 +56,7 @@ jobs:
       HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
       HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-      # On a run that needed approval this is the maintainer who approved it (or who
-      # re-ran it); on a run that didn't, it is the PR author.
+      # Whoever triggered the run: the approver, or the author if GitHub didn't ask for approval.
       APPROVER: ${{ github.event.workflow_run.triggering_actor.login }}
       BK_ORG: ${{ inputs.organization }}
       BK_PIPELINE: ${{ inputs.pipeline }}
@@ -83,8 +70,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Report the outcome on the PR commit, so that contributors and reviewers see
-          # why a commit did or did not get a build.
+          # Report the outcome as a commit status on the PR.
           status() {  # state description [url]
             gh api -X POST "repos/$REPO/statuses/$SHA" -f state="$1" \
               -f context="$STATUS_CONTEXT" -f description="${2:0:140}" \
@@ -112,17 +98,15 @@ jobs:
 
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid head sha"; exit 1; }
 
-          # 1. The run must have been approved (or triggered) by someone with write
-          #    access. "All external contributors" still lets every org member and
-          #    read-only collaborator skip approval.
+          # 1. Require write access: org members and read-only collaborators skip approval.
           perm=$(gh api "repos/$REPO/collaborators/$APPROVER/permission" --jq .permission)
           case "$perm" in
             admin|write) ;;
             *) refuse "Needs approval by a maintainer: re-run the approval workflow for this commit." ;;
           esac
 
-          # 2. Find the open PR whose head is still this exact commit.
-          #    workflow_run.pull_requests is empty for fork PRs.
+          # 2. Find the open PR whose head is still this commit
+          #    (workflow_run.pull_requests is empty for forks).
           prs=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" |
                 jq --arg sha "$SHA" --arg repo "$HEAD_REPO" \
                   '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo)]')
@@ -142,9 +126,8 @@ jobs:
           done
           $ok || refuse "PRs against $base are not built."
 
-          # 3. Refuse changes to protected paths. Commits-only fetch into a bare
-          #    repository; git lazily fetches the few trees the diff needs. Nothing from
-          #    the PR is checked out or executed.
+          # 3. Refuse changes to protected paths. Commits-only fetch into a bare repo;
+          #    git lazily fetches the trees the diff needs. Nothing is checked out.
           git init -q --bare pr.git
           git -C pr.git remote add origin "https://github.com/$REPO"
           git -C pr.git config http.extraheader \
@@ -163,7 +146,7 @@ jobs:
             fi
           fi
 
-          # 4. Skip if this commit already has a live build for this PR (e.g. a re-run).
+          # 4. Reuse an existing (not cancelled) build of this commit for this PR, e.g. on re-runs.
           existing=$(bk GET builds -G --data-urlencode "commit=$SHA" |
                      jq -r --arg pr "$pr" '[.[] | select(.pull_request.id == $pr and
                        (.state | IN("canceled", "canceling", "skipped", "not_run") | not))][0].web_url // empty')
@@ -173,20 +156,19 @@ jobs:
             exit 0
           fi
 
-          # 5. Create the pull-request build. The agent checks out refs/pull/N/head at
-          #    exactly $SHA, and BUILDKITE_PULL_REQUEST_REPO is the fork, as for a fork
-          #    PR build created by the webhook.
+          # 5. Create a pull-request build, as the webhook would for a fork PR: the agent
+          #    checks out refs/pull/N/head at $SHA, and BUILDKITE_PULL_REQUEST_REPO is the fork.
           title=$(jq -r '.[0].title' <<<"$prs")
-          labels=$(jq -r '[.[0].labels[].name] | join(",")' <<<"$prs")
+          labels=$(jq -c '[.[0].labels[].name]' <<<"$prs")
           clone_url=$(jq -r '.[0].head.repo.clone_url' <<<"$prs")
           build=$(jq -n --arg sha "$SHA" --arg branch "$HEAD_OWNER:$HEAD_BRANCH" \
                     --arg title "$title" --arg pr "$pr" --arg base "$base" \
-                    --arg repo "$clone_url" --arg labels "$labels" '{
+                    --arg repo "$clone_url" --argjson labels "$labels" '{
                       commit: $sha, branch: $branch, message: $title,
                       pull_request_id: ($pr | tonumber),
                       pull_request_base_branch: $base,
                       pull_request_repository: $repo,
-                      pull_request_labels: ($labels | split(",") | map(select(. != ""))),
+                      pull_request_labels: $labels,
                       ignore_pipeline_branch_filters: true
                     }' | bk POST builds -H 'Content-Type: application/json' --data-binary @-)
           url=$(jq -r .web_url <<<"$build")
@@ -194,7 +176,7 @@ jobs:
           echo "Approved by $APPROVER; created $url" >> "$GITHUB_STEP_SUMMARY"
           status success "Approved by $APPROVER; build #$number" "$url"
 
-          # 6. Cancel builds of older commits of this PR that are still queued or running.
+          # 6. Cancel the PR's queued or running builds of older commits.
           bk GET builds -G --data-urlencode "branch=$HEAD_OWNER:$HEAD_BRANCH" \
               -d 'state[]=scheduled' -d 'state[]=running' -d 'state[]=blocked' |
             jq -r --arg pr "$pr" --arg sha "$SHA" \
