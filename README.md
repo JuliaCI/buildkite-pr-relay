@@ -158,3 +158,8 @@ cleanup after each relay still runs.
   contain commits a maintainer approved.
 - **Approved commits run in the pipeline's normal jobs,** which may share caches with
   trusted builds. Approve accordingly.
+
+## Releases
+
+Releases are tagged `vX.Y.Z`; the `TagAlias` workflow then moves the major-version tag
+(`v2`) that callers use to the new release.

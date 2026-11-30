@@ -1,0 +1,32 @@
+# Points the major-version tag (v2) at every release tagged vX.Y.Z, so callers can use
+# relay.yml@v2. Runs from the tagged commit, so a release only moves its alias if this
+# file is part of it.
+name: TagAlias
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  alias:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Move the major-version tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          major=${GITHUB_REF_NAME%%.*}
+          [[ "$major" =~ ^v[0-9]+$ ]] || { echo "::error::unexpected tag $GITHUB_REF_NAME"; exit 1; }
+          if gh api "repos/$REPO/git/ref/tags/$major" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$REPO/git/refs/tags/$major" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$major" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          echo "Moved $major to $GITHUB_SHA ($GITHUB_REF_NAME)" | tee -a "$GITHUB_STEP_SUMMARY"
