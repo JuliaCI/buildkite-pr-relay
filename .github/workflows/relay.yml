@@ -1,17 +1,26 @@
-# Creates a Buildkite pull-request build for an approved fork-PR commit. See README.md.
+# Hands an approved fork-PR commit to Buildkite. See README.md.
 #
-# Runs with a Buildkite token, so it must never check out or run PR code. Values from
+# Runs with write credentials, so it must never check out or run PR code. Values from
 # the PR (branch, title, names) are untrusted: pass them via env, build JSON with jq,
 # never interpolate them into the script.
+#
+# The jobs declare no permissions and inherit the caller's: `branch` mode needs
+# `contents: write`, `api` mode only `contents: read`.
 name: Buildkite PR relay
 
 on:
   workflow_call:
     inputs:
-      pipeline:
-        description: Buildkite pipeline slug.
+      mode:
+        description: >-
+          `branch` pushes the commit to a `ci/pr-<N>` branch, which the pipeline builds as a branch;
+          `api` creates a pull-request build through the Buildkite API and needs `buildkite-token`.
         type: string
-        required: true
+        default: branch
+      pipeline:
+        description: Buildkite pipeline slug. Required in `api` mode; in `branch` mode only used for links.
+        type: string
+        default: ""
       organization:
         description: Buildkite organization slug.
         type: string
@@ -24,27 +33,28 @@ on:
         description: Space-separated git pathspecs; PRs that change them are not relayed. Empty disables the check.
         type: string
         default: ".github .buildkite"
+      branch-prefix:
+        description: Prefix of the mirror branches in `branch` mode; the PR number is appended.
+        type: string
+        default: "ci/pr-"
       status-context:
         description: Name of the relay's commit status.
         type: string
         default: "Buildkite PR relay"
     secrets:
       buildkite-token:
-        description: Buildkite API token with read_builds and write_builds.
-        required: true
+        description: Buildkite API token with read_builds and write_builds; `api` mode only.
+        required: false
 
 jobs:
   relay:
     # Only fork PRs; the Buildkite webhook builds same-repo PRs.
     if: >-
+      github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name != github.repository
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-      statuses: write
     # One relay per PR branch at a time; a newer pending run replaces an older one.
     concurrency:
       group: buildkite-pr-relay-${{ github.repository }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
@@ -60,10 +70,12 @@ jobs:
       # Whoever triggered the run: who approved or re-ran it, or the author if GitHub
       # didn't ask for approval.
       APPROVER: ${{ github.event.workflow_run.triggering_actor.login }}
+      MODE: ${{ inputs.mode }}
       BK_ORG: ${{ inputs.organization }}
       BK_PIPELINE: ${{ inputs.pipeline }}
       BASE_BRANCHES: ${{ inputs.base-branches }}
       PROTECTED_PATHS: ${{ inputs.protected-paths }}
+      BRANCH_PREFIX: ${{ inputs.branch-prefix }}
       STATUS_CONTEXT: ${{ inputs.status-context }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -98,6 +110,12 @@ jobs:
             }
           }
 
+          case "$MODE" in
+            branch) ;;
+            api) [ -n "$BUILDKITE_TOKEN" ] && [ -n "$BK_PIPELINE" ] ||
+                   { echo "::error::api mode needs the pipeline input and the buildkite-token secret"; exit 1; } ;;
+            *) echo "::error::unknown mode '$MODE'"; exit 1 ;;
+          esac
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid head sha"; exit 1; }
 
           # 1. Require write access: org members and read-only collaborators skip approval.
@@ -130,6 +148,8 @@ jobs:
 
           # 3. Refuse changes to protected paths. Commits-only fetch into a bare repo;
           #    git lazily fetches the trees the diff needs. Nothing is checked out.
+          #    In branch mode workflow files are always protected: the mirror branch is
+          #    first-party, and GitHub refuses to let this token push workflow changes anyway.
           git init -q --bare pr.git
           git -C pr.git remote add origin "https://github.com/$REPO"
           git -C pr.git config http.extraheader \
@@ -139,6 +159,7 @@ jobs:
           [ "$(git -C pr.git rev-parse refs/pr)" = "$SHA" ] ||
             { echo "::notice::PR #$pr moved past $SHA; nothing to do."; exit 0; }
           read -ra paths <<<"$PROTECTED_PATHS"
+          [ "$MODE" = branch ] && paths+=(.github/workflows)
           if [ ${#paths[@]} -gt 0 ]; then
             mb=$(git -C pr.git merge-base refs/base "$SHA")
             changed=$(git -C pr.git diff --no-renames --name-only "$mb" "$SHA" -- "${paths[@]}")
@@ -146,6 +167,29 @@ jobs:
               printf 'Protected files changed:\n%s\n' "$changed" >> "$GITHUB_STEP_SUMMARY"
               refuse "Changes $(paste -sd, - <<<"$changed"); a maintainer has to build this from a branch."
             fi
+          fi
+
+          if [ "$MODE" = branch ]; then
+            # 4. Point the PR's mirror branch at the commit. The pipeline's webhook builds
+            #    the push like any branch push; a superseded build of the PR keeps running
+            #    unless the pipeline cancels intermediate builds for these branches.
+            branch="$BRANCH_PREFIX$pr"
+            url=$RUN_URL
+            if [ -n "$BK_PIPELINE" ]; then
+              url="https://buildkite.com/$BK_ORG/$BK_PIPELINE/builds?branch=$(jq -rn --arg b "$branch" '$b | @uri')"
+            fi
+            current=$(gh api "repos/$REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || current=
+            if [ "$current" = "$SHA" ]; then
+              echo "$branch is already at $SHA" >> "$GITHUB_STEP_SUMMARY"
+            elif [ -z "$current" ]; then
+              gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$SHA" >/dev/null
+              echo "Approved by $APPROVER; created $branch at $SHA" >> "$GITHUB_STEP_SUMMARY"
+            else
+              gh api -X PATCH "repos/$REPO/git/refs/heads/$branch" -f sha="$SHA" -F force=true >/dev/null
+              echo "Approved by $APPROVER; moved $branch from $current to $SHA" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            status success "Approved by $APPROVER; mirrored to $branch" "$url"
+            exit 0
           fi
 
           # 4. Reuse an existing (not cancelled) build of this commit for this PR, e.g. on re-runs.
@@ -185,4 +229,38 @@ jobs:
               '.[] | select(.pull_request.id == $pr and .commit != $sha) | .number' |
             while read -r n; do
               bk PUT "builds/$n/cancel" >/dev/null && echo "Cancelled superseded build #$n" >> "$GITHUB_STEP_SUMMARY"
+            done
+
+  cleanup:
+    # Deletes the mirror branches of closed PRs. Runs on the caller's schedule and after
+    # every relay run, so it doesn't need pull_request_target.
+    if: >-
+      inputs.mode == 'branch' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'workflow_run')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: buildkite-pr-relay-cleanup-${{ github.repository }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+    steps:
+      - name: Delete mirror branches of closed PRs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "$BRANCH_PREFIX" ] || { echo "::error::empty branch-prefix"; exit 1; }
+          gh api --paginate "repos/$REPO/git/matching-refs/heads/$BRANCH_PREFIX" --jq '.[].ref' |
+            while read -r ref; do
+              pr=${ref#"refs/heads/$BRANCH_PREFIX"}
+              [[ "$pr" =~ ^[0-9]+$ ]] || continue
+              if ! state=$(gh api "repos/$REPO/pulls/$pr" --jq .state 2>&1); then
+                # Only a missing PR counts as closed; skip the branch on any other error.
+                grep -q 'HTTP 404' <<<"$state" || { echo "::warning::PR #$pr: $state"; continue; }
+                state=missing
+              fi
+              [ "$state" = open ] && continue
+              gh api -X DELETE "repos/$REPO/git/$ref" </dev/null
+              echo "Deleted ${ref#refs/heads/} (PR #$pr is $state)" | tee -a "$GITHUB_STEP_SUMMARY"
             done
