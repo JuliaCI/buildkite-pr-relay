@@ -18,10 +18,17 @@ GitHub can hold workflow runs on outside contributors' PRs until a maintainer cl
    - does nothing, and posts no status, unless the commit is still the head of an open PR;
    - by default, requires the PR to target the default branch and to leave `.github/` and
      `.buildkite/` unchanged;
-   - creates a Buildkite pull-request build of the commit, or reuses an existing one, and
-     cancels the PR's queued or running builds of older commits;
-   - reports the outcome as a `Buildkite PR relay` commit status. A success means a build
-     exists, not that CI passed.
+   - hands the commit to Buildkite in one of two ways (the `mode` input):
+     - **`branch`** (default) points the branch `ci/pr-<N>` at the commit. The pipeline's
+       webhook builds it like any branch push. This needs only the repository's own
+       `GITHUB_TOKEN`; no Buildkite token.
+     - **`api`** creates a Buildkite pull-request build of the commit through the API (or
+       reuses an existing one) and cancels the PR's queued or running builds of older commits.
+       This needs a Buildkite API token.
+   - reports the outcome as a `Buildkite PR relay` commit status. A success means the commit
+     was handed to Buildkite, not that CI passed.
+3. **Cleanup** (`branch` mode). After every relay, and on the caller's schedule, the relay
+   deletes the `ci/pr-<N>` branches of closed PRs.
 
 The relay never checks out or runs PR code.
 
@@ -31,17 +38,19 @@ The relay never checks out or runs PR code.
   same-repository PRs to the Buildkite webhook. Those come from people with write access.
 - **Two workflows.** GitHub holds a fork PR's `pull_request` run for approval, but that run
   has no access to secrets and uses the PR's copy of the workflow, which the author can edit. A
-  `workflow_run` uses the default branch's copy and gets the Buildkite token.
-- **A Buildkite API token, not a branch push.** The API creates a build of the exact commit and
-  records the PR number, base branch and fork URL on it, like a webhook-created fork-PR
-  build.
-  - A push to a branch of the repository would instead create a branch build: PR-only
-    pipelines (such as JuliaLang/julia's) would skip it, and pipelines and hooks would see
-    it as first-party.
-  - Branches would also pile up in every repository.
-- **Secrets.** The Buildkite token stays in the GitHub job. The build gets what the
-  pipeline and agents give any fork-PR build. For example, hooks that withhold secrets when
-  `BUILDKITE_PULL_REQUEST_REPO` is a fork keep doing so.
+  `workflow_run` uses the default branch's copy and gets write access.
+- **Branch or API.**
+  - **`branch`** needs no credential outside GitHub, so any repository can adopt it. The build
+    is a first-party branch build: `BUILDKITE_PULL_REQUEST` is `false`, and pipelines and
+    hooks that trust branch builds (for example by decrypting secrets) trust it too. Use it
+    only where approved PR code may get what a maintainer's branch gets. Buildkite names
+    the build's creator after the commit author's email, which the contributor chooses.
+  - **`api`** creates a real pull-request build: PR number, base branch and fork URL are
+    recorded, and hooks that withhold secrets from forks keep doing so. PR-only pipelines
+    (such as JuliaLang/julia's) need this mode. A leaked token lets anyone create builds in
+    the pipelines its user can build.
+- **No `pull_request_target`.** GitHub blocks it by default in public repositories from
+  2026-12-02, so branch cleanup runs on a schedule and after each relay instead.
 
 ## Setup
 
@@ -51,15 +60,16 @@ Replace `OWNER/REPO` and `ORG`.
    https://github.com/OWNER/REPO/settings/actions, or for a whole org at
    https://github.com/organizations/ORG/settings/actions. The first-time-contributor
    options stop asking after one merged PR.
-2. **Create a Buildkite API token** with only `read_builds` and `write_builds` at
-   https://buildkite.com/user/api-access-tokens/new. It can create builds in every pipeline
-   its user can build, so prefer a user limited to the relayed pipelines.
-3. **Save the token as the Actions secret `BUILDKITE_TOKEN`** at
-   https://github.com/OWNER/REPO/settings/secrets/actions/new, or as an org secret at
-   https://github.com/organizations/ORG/settings/secrets/actions/new.
-4. **Turn off fork builds in Buildkite.** In the pipeline's GitHub settings, disable
-   *Build pull requests from third-party forked repositories*.
-5. **Add the two workflows below** to the default branch.
+2. **Configure the Buildkite pipeline** (its GitHub settings):
+   - disable *Build pull requests from third-party forked repositories*;
+   - `branch` mode: make sure branch builds are on and the branch filter (if any) includes
+     `ci/pr-*`. Optionally enable *Cancel intermediate builds* and *Cancel deleted branch
+     builds* for `ci/pr-*`, so a newer approval or a closed PR stops older builds.
+3. `api` mode only: **create a Buildkite API token** with only `read_builds` and
+   `write_builds` at https://buildkite.com/user/api-access-tokens/new, for a user limited to
+   the relayed pipelines, and save it as the Actions secret `BUILDKITE_TOKEN` (ideally in an
+   environment restricted to the default branch).
+4. **Add the two workflows below** to the default branch.
 
 `.github/workflows/BuildkiteApproval.yml`:
 
@@ -76,7 +86,7 @@ jobs:
       - run: "true"
 ```
 
-`.github/workflows/BuildkiteRelay.yml`:
+`.github/workflows/BuildkiteRelay.yml` (`branch` mode):
 
 ```yaml
 name: Buildkite relay
@@ -84,25 +94,39 @@ on:
   workflow_run:
     workflows: ["Buildkite approval"]   # must match the name above
     types: [completed]
+  schedule:
+    - cron: "37 * * * *"                # deletes mirror branches of closed PRs
+  workflow_dispatch:
 permissions:
-  contents: read
+  contents: write                       # push and delete ci/pr-<N>
   pull-requests: read
   statuses: write
 jobs:
   relay:
     uses: maleadt/buildkite-pr-relay/.github/workflows/relay.yml@v1
     with:
-      pipeline: cuda-dot-jl             # Buildkite pipeline slug
+      pipeline: cuda-dot-jl             # Buildkite pipeline slug, for links
+```
+
+For `api` mode, drop the schedule, grant `contents: read` instead of `write`, and add
+`mode: api` plus
+
+```yaml
     secrets:
       buildkite-token: ${{ secrets.BUILDKITE_TOKEN }}
 ```
 
+GitHub disables schedules in public repositories after 60 days without activity; the
+cleanup after each relay still runs.
+
 | Input | Default | |
 |---|---|---|
-| `pipeline` | required | Buildkite pipeline slug |
+| `mode` | `branch` | `branch` or `api`, see above |
+| `pipeline` | none | Buildkite pipeline slug; required in `api` mode, used for links in `branch` mode |
 | `organization` | `julialang` | Buildkite organization slug |
 | `base-branches` | default branch | space-separated globs, e.g. `master release-*` |
-| `protected-paths` | `.github .buildkite` | git pathspecs; PRs changing them aren't relayed (empty: no check) |
+| `protected-paths` | `.github .buildkite` | git pathspecs; PRs changing them aren't relayed (empty: no check; `branch` mode always protects `.github/workflows`) |
+| `branch-prefix` | `ci/pr-` | `branch` mode: mirror branch name before the PR number |
 | `status-context` | `Buildkite PR relay` | name of the relay's commit status |
 
 ## Approving
@@ -119,6 +143,8 @@ jobs:
 
 - **The relay never checks out PR files.** It reads the PR through the GitHub API and
   checks changed paths in a bare git repository.
-- **Builds are pinned** to the approved commit.
+- **Builds are pinned** to the approved commit. In `branch` mode a newer approval moves
+  `ci/pr-<N>`; a PR opened from that branch counts as a same-repository PR, but it can only
+  contain commits a maintainer approved.
 - **Approved commits run in the pipeline's normal jobs,** which may share caches with
   trusted builds. Approve accordingly.
