@@ -13,8 +13,6 @@ GitHub can hold workflow runs on outside contributors' PRs until a maintainer cl
 2. **Relay.** When the run completes, a `workflow_run` workflow on the default branch calls
    [`relay.yml`](.github/workflows/relay.yml), which acts only on successful fork-PR runs.
    The relay:
-   - requires the user who triggered the run (who approved or re-ran it, or the author if
-     GitHub didn't ask for approval) to have write access;
    - does nothing, and posts no status, unless the commit is still the head of an open PR;
    - by default, requires the PR to target the default branch and to leave `.github/` and
      `.buildkite/` unchanged;
@@ -56,10 +54,12 @@ The relay never checks out or runs PR code.
 
 Replace `OWNER/REPO` and `ORG`.
 
-1. **Require approval for all external contributors** at
+1. **Set the approval policy** for fork PR workflows at
    https://github.com/OWNER/REPO/settings/actions, or for a whole org at
-   https://github.com/organizations/ORG/settings/actions. The first-time-contributor
-   options stop asking after one merged PR.
+   https://github.com/organizations/ORG/settings/actions: *Require approval for all
+   external contributors*, or *for first-time contributors* to also build returning
+   contributors' commits without approval. The relay follows this policy; GitHub's default
+   (*first-time contributors who are new to GitHub*) lets almost everyone through.
 2. **Configure the Buildkite pipeline** (its GitHub settings):
    - disable *Build pull requests from third-party forked repositories*;
    - `branch` mode: make sure branch builds are on and the branch filter (if any) includes
@@ -126,7 +126,6 @@ cleanup after each relay still runs.
 | `organization` | `julialang` | Buildkite organization slug |
 | `base-branches` | default branch | space-separated globs, e.g. `master release-*` |
 | `protected-paths` | `.github .buildkite` | git pathspecs; PRs changing them aren't relayed (empty: no check; `branch` mode always protects `.github/workflows`) |
-| `trust-contributors` | `false` | relay unapproved commits of returning contributors, org members and collaborators |
 | `branch-prefix` | `ci/pr-` | `branch` mode: mirror branch name before the PR number |
 | `status-context` | `Buildkite PR relay` | name of the relay's commit status |
 
@@ -141,13 +140,14 @@ cleanup after each relay still runs.
   (or a maintainer clicks *Update branch*) and the new commit needs approval.
 - **PRs that change `.github/` or `.buildkite/` aren't relayed.** To build one, push it to a
   branch of the repository.
-- **Runs GitHub didn't hold** (org members without write access, or returning contributors
-  when the repository only requires approval for first-time contributors) get a pending
-  `Buildkite PR relay` status. To approve the commit, follow its link and re-run that
-  *Buildkite approval* run (on GitHub). With `trust-contributors: true`, the relay instead
-  builds commits of authors who have had a commit merged before (or are org members or
-  collaborators) without approval. That matches GitHub's first-time-contributors policy, but
-  means one merged PR, however trivial, gives its author GPU CI on every later commit.
+- **The repository's approval policy decides who needs approval.** The relay builds every
+  commit whose *Buildkite approval* run GitHub let complete, held or not. With *all external
+  contributors*, every commit of an outside contributor needs approval; with *first-time
+  contributors*, only those of authors without a merged commit. GitHub's default, *first-time
+  contributors who are new to GitHub*, holds almost nobody: aged or compromised accounts
+  pass, so don't leave it at that. Org members skip approval under every policy.
+- **Updating a fork PR's branch counts as approval.** *Update branch* (or any push by a
+  maintainer to the PR branch) triggers a run by that maintainer, which GitHub doesn't hold.
 
 ## Security
 
