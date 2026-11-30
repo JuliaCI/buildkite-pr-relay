@@ -126,6 +126,7 @@ cleanup after each relay still runs.
 | `organization` | `julialang` | Buildkite organization slug |
 | `base-branches` | default branch | space-separated globs, e.g. `master release-*` |
 | `protected-paths` | `.github .buildkite` | git pathspecs; PRs changing them aren't relayed (empty: no check; `branch` mode always protects `.github/workflows`) |
+| `trust-contributors` | `false` | relay unapproved commits of returning contributors, org members and collaborators |
 | `branch-prefix` | `ci/pr-` | `branch` mode: mirror branch name before the PR number |
 | `status-context` | `Buildkite PR relay` | name of the relay's commit status |
 
@@ -140,8 +141,13 @@ cleanup after each relay still runs.
   (or a maintainer clicks *Update branch*) and the new commit needs approval.
 - **PRs that change `.github/` or `.buildkite/` aren't relayed.** To build one, push it to a
   branch of the repository.
-- **Org members without write access** skip GitHub's approval, so the relay refuses their
-  runs. To approve one, review the commit and re-run its *Buildkite approval* run.
+- **Runs GitHub didn't hold** (org members without write access, or returning contributors
+  when the repository only requires approval for first-time contributors) get a pending
+  `Buildkite PR relay` status. To approve the commit, follow its link and re-run that
+  *Buildkite approval* run (on GitHub). With `trust-contributors: true`, the relay instead
+  builds commits of authors who have had a commit merged before (or are org members or
+  collaborators) without approval. That matches GitHub's first-time-contributors policy, but
+  means one merged PR, however trivial, gives its author GPU CI on every later commit.
 
 ## Security
 

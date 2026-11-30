@@ -33,6 +33,13 @@ on:
         description: Space-separated git pathspecs; PRs that change them are not relayed. Empty disables the check.
         type: string
         default: ".github .buildkite"
+      trust-contributors:
+        description: >-
+          Also relay commits that no maintainer approved if the PR's author has had a commit merged
+          into the repository before (GitHub's "contributor" association), or is an org member or
+          collaborator. Matches the "Require approval for first-time contributors" policy.
+        type: boolean
+        default: false
       branch-prefix:
         description: Prefix of the mirror branches in `branch` mode; the PR number is appended.
         type: string
@@ -70,6 +77,8 @@ jobs:
       # Whoever triggered the run: who approved or re-ran it, or the author if GitHub
       # didn't ask for approval.
       APPROVER: ${{ github.event.workflow_run.triggering_actor.login }}
+      APPROVAL_RUN_URL: ${{ github.event.workflow_run.html_url }}
+      TRUST_CONTRIBUTORS: ${{ inputs.trust-contributors }}
       MODE: ${{ inputs.mode }}
       BK_ORG: ${{ inputs.organization }}
       BK_PIPELINE: ${{ inputs.pipeline }}
@@ -118,13 +127,6 @@ jobs:
           esac
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid head sha"; exit 1; }
 
-          # 1. Require write access: org members and read-only collaborators skip approval.
-          perm=$(gh api "repos/$REPO/collaborators/$APPROVER/permission" --jq .permission)
-          case "$perm" in
-            admin|write) ;;
-            *) refuse "Needs approval by a maintainer: re-run the approval workflow for this commit." ;;
-          esac
-
           # 2. Find the open PR whose head is still this commit
           #    (workflow_run.pull_requests is empty for forks).
           prs=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" |
@@ -136,7 +138,28 @@ jobs:
           fi
           pr=$(jq -r '.[0].number' <<<"$prs")
           base=$(jq -r '.[0].base.ref' <<<"$prs")
+          author=$(jq -r '.[0].user.login' <<<"$prs")
+          association=$(jq -r '.[0].author_association' <<<"$prs")
           [[ "$pr" =~ ^[0-9]+$ ]]
+
+          # 1. Require approval: whoever triggered the run (who approved or re-ran it) needs write
+          #    access. Runs GitHub didn't hold (e.g. org members, or returning contributors under
+          #    a first-time-contributors policy) have the author as triggering actor. With
+          #    trust-contributors, an author who has had a commit merged needs no approval.
+          perm=$(gh api "repos/$REPO/collaborators/$APPROVER/permission" --jq .permission)
+          case "$perm" in
+            admin|write) approved_by="Approved by $APPROVER" ;;
+            *)
+              if [ "$TRUST_CONTRIBUTORS" = true ] && [ "$APPROVER" = "$author" ] &&
+                 [[ "$association" =~ ^(CONTRIBUTOR|COLLABORATOR|MEMBER|OWNER)$ ]]; then
+                approved_by="Trusted contributor $author"
+              else
+                echo "Waiting for approval: run by $APPROVER ($association), who lacks write access." >> "$GITHUB_STEP_SUMMARY"
+                status pending "Waiting for a maintainer to approve this commit by re-running this run." "$APPROVAL_RUN_URL"
+                exit 0
+              fi
+              ;;
+          esac
 
           read -ra patterns <<<"${BASE_BRANCHES:-$DEFAULT_BRANCH}"
           ok=false
@@ -191,12 +214,12 @@ jobs:
               echo "$branch is already at $SHA" >> "$GITHUB_STEP_SUMMARY"
             elif [ -z "$current" ]; then
               gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$SHA" >/dev/null
-              echo "Approved by $APPROVER; created $branch at $SHA" >> "$GITHUB_STEP_SUMMARY"
+              echo "$approved_by; created $branch at $SHA" >> "$GITHUB_STEP_SUMMARY"
             else
               gh api -X PATCH "repos/$REPO/git/refs/heads/$branch" -f sha="$SHA" -F force=true >/dev/null
-              echo "Approved by $APPROVER; moved $branch from $current to $SHA" >> "$GITHUB_STEP_SUMMARY"
+              echo "$approved_by; moved $branch from $current to $SHA" >> "$GITHUB_STEP_SUMMARY"
             fi
-            status success "Approved by $APPROVER; mirrored to $branch" "$url"
+            status success "$approved_by; mirrored to $branch" "$url"
             exit 0
           fi
 
@@ -206,7 +229,7 @@ jobs:
                        (.state | IN("canceled", "canceling", "skipped", "not_run") | not))][0].web_url // empty')
           if [ -n "$existing" ]; then
             echo "Already built: $existing" >> "$GITHUB_STEP_SUMMARY"
-            status success "Approved by $APPROVER" "$existing"
+            status success "$approved_by" "$existing"
             exit 0
           fi
 
@@ -227,8 +250,8 @@ jobs:
                     }' | bk POST builds -H 'Content-Type: application/json' --data-binary @-)
           url=$(jq -r .web_url <<<"$build")
           number=$(jq -r .number <<<"$build")
-          echo "Approved by $APPROVER; created $url" >> "$GITHUB_STEP_SUMMARY"
-          status success "Approved by $APPROVER; build #$number" "$url"
+          echo "$approved_by; created $url" >> "$GITHUB_STEP_SUMMARY"
+          status success "$approved_by; build #$number" "$url"
 
           # 6. Cancel the PR's queued or running builds of older commits.
           bk GET builds -G --data-urlencode "branch=$HEAD_OWNER:$HEAD_BRANCH" \
