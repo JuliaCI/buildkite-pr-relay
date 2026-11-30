@@ -134,6 +134,10 @@ cleanup after each relay still runs.
 - **Every new head commit needs its own approval.** Review the PR, reload it, and check that the head
   commit is still the one you reviewed before clicking *Approve workflows to run*. The
   button approves whatever the head is when you click.
+- **In `branch` mode, PRs whose `.github/workflows` differ from the default branch's aren't
+  relayed,** even if the PR didn't change them: GitHub doesn't let `GITHUB_TOKEN` create such a
+  branch. After a workflow change on the default branch, contributors have to merge or rebase
+  (or a maintainer clicks *Update branch*) and the new commit needs approval.
 - **PRs that change `.github/` or `.buildkite/` aren't relayed.** To build one, push it to a
   branch of the repository.
 - **Org members without write access** skip GitHub's approval, so the relay refuses their

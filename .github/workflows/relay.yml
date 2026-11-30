@@ -155,7 +155,8 @@ jobs:
           git -C pr.git config http.extraheader \
             "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           git -C pr.git fetch -q --filter=tree:0 --no-tags origin \
-            "+refs/heads/$base:refs/base" "+refs/pull/$pr/head:refs/pr"
+            "+refs/heads/$base:refs/base" "+refs/heads/$DEFAULT_BRANCH:refs/default" \
+            "+refs/pull/$pr/head:refs/pr"
           [ "$(git -C pr.git rev-parse refs/pr)" = "$SHA" ] ||
             { echo "::notice::PR #$pr moved past $SHA; nothing to do."; exit 0; }
           read -ra paths <<<"$PROTECTED_PATHS"
@@ -170,6 +171,13 @@ jobs:
           fi
 
           if [ "$MODE" = branch ]; then
+            # GitHub refuses this token any ref whose workflow files differ from the default
+            # branch's, even when the PR didn't change them, so a PR behind a workflow change
+            # has to catch up first.
+            if [ -n "$(git -C pr.git diff --name-only refs/default "$SHA" -- .github/workflows)" ]; then
+              refuse "Workflow files differ from $DEFAULT_BRANCH; merge or rebase onto $DEFAULT_BRANCH, then get the new commit approved."
+            fi
+
             # 4. Point the PR's mirror branch at the commit. The pipeline's webhook builds
             #    the push like any branch push; a superseded build of the PR keeps running
             #    unless the pipeline cancels intermediate builds for these branches.
