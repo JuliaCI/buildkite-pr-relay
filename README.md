@@ -103,7 +103,7 @@ permissions:
   statuses: write
 jobs:
   relay:
-    uses: maleadt/buildkite-pr-relay/.github/workflows/relay.yml@v1
+    uses: JuliaCI/buildkite-pr-relay/.github/workflows/relay.yml@v2
     with:
       pipeline: cuda-dot-jl             # Buildkite pipeline slug, for links
 ```
