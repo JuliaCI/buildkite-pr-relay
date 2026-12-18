@@ -64,7 +64,8 @@ Replace `OWNER/REPO` and `ORG`.
    - disable *Build pull requests from third-party forked repositories*;
    - `branch` mode: make sure branch builds are on and the branch filter (if any) includes
      `ci/pr-*`. Optionally enable *Cancel intermediate builds* and *Cancel deleted branch
-     builds* for `ci/pr-*`, so a newer approval or a closed PR stops older builds.
+     builds* for `ci/pr-*`, so a newer approval or a closed PR stops older builds. A
+     branch named `ci` blocks every `ci/pr-<N>` branch; rename it or set `branch-prefix`.
 3. `api` mode only: **create a Buildkite API token** with only `read_builds` and
    `write_builds` at https://buildkite.com/user/api-access-tokens/new, for a user limited to
    the relayed pipelines, and save it as the Actions secret `BUILDKITE_TOKEN` (ideally in an

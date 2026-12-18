@@ -194,6 +194,15 @@ jobs:
             if [ "$current" = "$SHA" ]; then
               echo "$branch is already at $SHA" >> "$GITHUB_STEP_SUMMARY"
             elif [ -z "$current" ]; then
+              # Git can't create ci/pr-N while a branch named ci exists; GitHub then only
+              # answers "Reference update failed".
+              parent=$branch
+              while [[ "$parent" == */* ]]; do
+                parent=${parent%/*}
+                if gh api "repos/$REPO/git/ref/heads/$parent" >/dev/null 2>&1; then
+                  refuse "The branch $parent prevents creating $branch; delete or rename it, or change branch-prefix."
+                fi
+              done
               gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$SHA" >/dev/null
               echo "$approved_by; created $branch at $SHA" >> "$GITHUB_STEP_SUMMARY"
             else
